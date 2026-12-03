@@ -1,0 +1,15 @@
+/build/
+/.mygo/
+mygo_windows_*.syso
+
+# Local development and verification artifacts
+/.cache/
+/.ref/
+.DS_Store
+
+# Go test/profiling binaries
+*.test
+
+# Root binaries from plain `go build`
+/pedeef
+/pedeef.exe

@@ -1,0 +1,14 @@
+{
+  "name": "Pedeef",
+  "slug": "pedeef",
+  "identifier": "com.pedeef.app",
+  "version": "0.1.0",
+  "copyright": "© 2026 Pedeef contributors",
+  "license": "MIT",
+  "out": "build",
+  "linux": {
+    "comment": "Merge and split PDF files on your device."
+  },
+  "ios": { "minimumSystemVersion": "17.0" },
+  "android": { "minSdk": 26 }
+}
