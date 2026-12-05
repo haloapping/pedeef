@@ -46,8 +46,20 @@ func (a *app) view(c *ui.Context) {
 			ui.Divider(c)
 			a.main(c, t, width)
 			a.footer(c, t)
+			a.attributionFooter(c, t)
 		})
 	})
+}
+
+func (a *app) attributionFooter(c *ui.Context, t *ui.Theme) {
+	ui.Row(c).Role(ui.RoleContentInfo).FillWidth().Height(16).Justify(ui.Center).
+		AlignItems(ui.Center).Gap(4).Label("Made with ❤️ by haloapping + Anak Intern").
+		Children(func() {
+			ui.Text(c, "Made with ❤️ by").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+			ui.Link(c, "haloapping", "https://haloapping.onrender.com").
+				FontSize(10.5).Underline().DecorationThickness(1).UnderlineOffset(2)
+			ui.Text(c, "+ Anak Intern").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+		})
 }
 
 func (a *app) header(c *ui.Context, t *ui.Theme) {

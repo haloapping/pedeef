@@ -370,6 +370,10 @@ docs/                   screenshots
 resources/              app icon required by MyGo
 ```
 
+## Credits
+
+Made with ❤️ by [haloapping](https://haloapping.onrender.com) + Anak Intern.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

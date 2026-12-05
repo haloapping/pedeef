@@ -510,3 +510,20 @@ func TestEditImageOverlayDrag(t *testing.T) {
 		t.Errorf("image overlay X after drag = %v, want more than %v", a.edit.overlays[1].X, before)
 	}
 }
+
+func TestAttributionFooter(t *testing.T) {
+	a := demoApp()
+	tt := ui.NewTester(a.view, 980, 700)
+	for _, text := range []string{"Made with ❤️ by", "haloapping", "+ Anak Intern"} {
+		if !tt.HasText(text) {
+			t.Errorf("attribution footer is missing %q; texts %q", text, tt.Texts())
+		}
+	}
+	if err := tt.Click("haloapping"); err != nil {
+		t.Fatal(err)
+	}
+	urls := tt.OpenedURLs()
+	if len(urls) != 1 || urls[0] != "https://haloapping.onrender.com" {
+		t.Fatalf("opened URLs = %q", urls)
+	}
+}

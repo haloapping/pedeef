@@ -54,7 +54,7 @@ func (a *app) editBody(c *ui.Context, t *ui.Theme) {
 	if maxPageW < 180 {
 		maxPageW = 180
 	}
-	maxPageH := float32(height) - 280
+	maxPageH := float32(height) - 310
 	if a.feedback != nil {
 		maxPageH -= 60
 	}
