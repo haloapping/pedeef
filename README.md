@@ -1,24 +1,36 @@
 # Pedeef
 
-**Merge and split PDFs on your device.** A small native desktop app written in
-Go with [MyGo](https://github.com/egoist/mygo), with no webview, no frontend
-build, and no PDF service in the cloud. The PDF engine uses only the Go
-standard library.
+**Merge, split, and edit PDFs on your device.** A small native desktop app
+written in Go with [MyGo](https://github.com/egoist/mygo), with no webview, no
+frontend build, and no cloud service. The PDF engine uses only the Go standard
+library.
 
 ![Pedeef merge window](docs/screenshot-merge.png)
 
-- **Merge**: drop in PDFs, drag rows to reorder (or use the arrow buttons), and
-  save one combined document.
+- **Merge**: drop in PDFs, Word/OpenDocument documents, Excel workbooks,
+  PowerPoint presentations, text files, or images; drag rows to reorder (or use
+  the arrow buttons); and save one combined PDF. Non-PDF files are converted
+  locally with LibreOffice.
+- **Preview and drag-reorder**: before saving a merge, review the exact output
+  page ranges, drag rows to change their order, then open the real merged PDF
+  in your system viewer.
 - **Split**: create one PDF per page, or save custom ranges such as
   `1-3, 5, 8-10`, into a single ZIP archive. WinRAR, Finder, and Explorer can
   open it.
+- **Edit**: open a PDF, add editable text boxes, images, or signature images,
+  drag them into place, and save a new PDF. Existing page content and layout are
+  copied unchanged; edits are separate transparent layers.
 - **Native UI**: MyGo draws the interface on the GPU from Go. It uses the
   system light or dark theme and needs no WebView.
 - **Fast and quiet**: files are read and written off the UI thread, the list is
   virtualized, and encoded page streams are copied rather than rasterized or
   re-compressed. Progress is reported while work runs.
-- **Local by design**: the app contains no network code. PDFs never leave your
-  computer.
+- **Local by design**: the app contains no network code. Sources are converted
+  by the LibreOffice already installed on your computer; nothing is uploaded.
+
+![Pedeef merge preview](docs/screenshot-preview.png)
+
+![Pedeef edit window](docs/screenshot-edit.png)
 
 ![Pedeef split window](docs/screenshot-split.png)
 
@@ -27,6 +39,29 @@ standard library.
 - [Go](https://go.dev/dl/) 1.27.3 or later.
 - Linux only: the GTK 3 runtime MyGo's native UI uses. No C toolchain or cgo is
   needed to build the app.
+- **LibreOffice** to merge anything other than PDFs: Word, Excel,
+  PowerPoint, OpenDocument, RTF, text, and image files. PDF-only merge and all
+  splitting work without it. Pedeef looks for `soffice`/`libreoffice` in
+  `PATH` and the standard macOS and Windows install locations. Set
+  `PEDEEF_SOFFICE` to an executable path if it lives elsewhere.
+- **A PDF page renderer for editing**: [Poppler](https://poppler.freedesktop.org/)'s
+  `pdftoppm` when present, otherwise LibreOffice. Page images are rendered only
+  for the editor preview; saved PDFs keep their original vector content.
+  Editing needs one of these tools, and the same `PEDEEF_SOFFICE` override
+  applies to the LibreOffice fallback.
+
+Merge accepts:
+
+| Family | Extensions |
+|---|---|
+| PDF | `.pdf` |
+| Word / OpenDocument | `.doc`, `.docx`, `.odt`, `.rtf` |
+| Excel / OpenDocument | `.xls`, `.xlsx`, `.ods` |
+| PowerPoint / OpenDocument | `.ppt`, `.pptx`, `.odp` |
+| Images | `.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.tif`, `.tiff`, `.webp`, `.svg` |
+| Text | `.txt` |
+
+Split accepts PDF files only.
 
 The `mygo` CLI is pinned as a [Go tool](https://go.dev/doc/modules/managing-dependencies#tools)
 in `go.mod`, so Bun, npm, and Node are not needed.
@@ -38,7 +73,7 @@ go tool mygo dev
 ```
 
 The first run downloads the pinned MyGo CLI and its modules. Cmd+O on macOS,
-Ctrl+O elsewhere, opens PDFs without reaching for the mouse.
+Ctrl+O elsewhere, opens files without reaching for the mouse.
 
 ## Test
 
@@ -49,8 +84,10 @@ go vet ./...
 ```
 
 The PDF engine tests use generated fixtures, including a PDF 1.5 file with a
-compressed cross-reference stream and compressed object stream. A benchmark
-merges 3 × 100-page documents:
+compressed cross-reference stream and compressed object stream. Conversion
+tests run when LibreOffice is installed. Page-rendering and visual edit tests
+need `pdftoppm` or LibreOffice and are skipped otherwise. A benchmark merges
+3 × 100-page documents:
 
 ```sh
 go test . -run '^$' -bench 'BenchmarkMerge100Pages|BenchmarkSplitArchive' -benchmem
@@ -155,6 +192,52 @@ job snapshot followed by `Window.Invalidate`. The view never blocks on disk I/O
 or PDF work. See the [MyGo native UI documentation](https://mygo.run/docs/ui)
 and the [desktop APIs](https://mygo.run/docs/native).
 
+### Merge preview
+
+Clicking **Preview & merge** converts the non-PDF inputs once and reads every
+resulting PDF. The preview screen then shows the exact output page range for
+each source, in merge order, and the final page count. Drag any row (or use
+the grip) to change the merge order; page ranges update immediately and the
+prepared PDFs are reused. **Open PDF preview**
+writes a temporary merged PDF and opens it in the desktop's PDF viewer so the
+actual content can be checked before saving. **Merge & Save** asks for the
+destination and merges the already-prepared PDFs without converting them a
+second time. **Back** removes the prepared temporary files.
+
+The native preview does not rasterize PDF pages itself; the page plan is native
+and page content opens in the system viewer.
+
+### Mixed-file conversion
+
+PDFs are merged directly by the PDF engine. Every other supported file is
+converted one at a time with headless LibreOffice into a temporary PDF, in the
+same order as the on-screen list. `mergeToPDF` keeps those PDFs in a private
+temporary directory and removes the whole directory after the merged PDF is
+written. The conversion process has a three-minute timeout per file and runs
+off the UI thread, with its own progress stages.
+
+LibreOffice is not bundled: it is found at runtime in `PATH` or the standard
+application locations, or from `PEDEEF_SOFFICE`. The app never invokes a shell;
+paths are passed to `exec.Command` as separate arguments.
+
+### Non-destructive editing
+
+The Edit tab opens a PDF and renders the current page with `pdftoppm` or
+LibreOffice for display. Added text, images, and signatures are kept as editor
+items in page-relative coordinates and can be dragged, resized, edited, or
+removed. Page navigation works on multi-page files.
+
+Saving never reflows or rewrites existing page content. Each edited page keeps
+its original content streams and resources; a `q`/`Q` wrapper isolates the
+original graphics state, and a separate overlay content stream is appended with
+the new text or image XObjects. This preserves the existing layout, fonts,
+vectors, images, annotations, page boxes, and rotation. Rotated and cropped
+pages are mapped back into page coordinates.
+
+Text overlays use the PDF standard Helvetica font with WinAnsi encoding. Images
+and signatures can be PNG, JPEG, or GIF; transparent PNGs keep their alpha
+channel. Characters the standard font cannot encode are rejected at save time.
+
 ### Standard-library PDF engine
 
 The PDF engine's files in this directory (`pdf_parser.go`, `pdf_document.go`,
@@ -207,6 +290,16 @@ comfortable for this utility's UI.
 Pedeef handles the page-level content of everyday PDFs. It does not rebuild every
 document-level feature when pages are copied into a new file:
 
+- **Non-PDF conversion depends on LibreOffice.** Its fidelity, fonts, and
+  page layout are whatever LibreOffice produces. The app does not embed
+  Microsoft Office engines.
+- **Editing is non-destructive overlay editing.** Existing PDF text is not
+  rewritten or reflowed. New text is an independently editable overlay, so the
+  original page layout cannot move. Text overlays use Helvetica/WinAnsi rather
+  than the document's font.
+- **The editor needs a page image renderer.** Poppler or LibreOffice must be
+  available to display pages while editing. The saved PDF itself is still
+  written by the standard-library PDF engine.
 - **Password-protected PDFs** are not supported. Remove the password with the
   app that owns it first.
 - **Split archives are ZIP, not RAR.** RAR is proprietary and the Go standard
@@ -221,7 +314,7 @@ document-level feature when pages are copied into a new file:
   cannot be opened. Page content filters are copied as-is.
 
 For these cases, a full PDF toolkit is a better fit. Pedeef is intentionally a
-small, dependable merge/split utility.
+small, dependable PDF utility.
 
 ## Project layout
 
@@ -233,6 +326,13 @@ main.go                 window and app startup
 Makefile                run/test/check/build shortcuts
 app.go                  state, async jobs, dialogs, actions
 view.go                 native UI
+convert.go              mixed-file detection and LibreOffice conversion
+edit.go                 editor state, file actions, image loading, saving
+edit_view.go            native page editor, overlay dragging and properties
+edit_render.go          Poppler/LibreOffice page rendering for the editor
+pdf_edit.go             page geometry and vector-preserving overlay PDF writer
+process_other.go        window helper for non-Windows platforms
+process_windows.go      hides LibreOffice's console window on Windows
 ranges.go               page-range parser and formatting
 icons.go                inline SVG icons
 renderer_linux.go       automatic CPU-renderer fallback without a GPU
@@ -248,6 +348,8 @@ pdf_merge.go            merge/split operations, ZIP archives, file naming
 pdf_parser_test.go      parser tests
 pdf_decode_test.go      decoder tests
 pdf_test.go             engine and archive tests, benchmarks
+convert_test.go         file-kind, conversion, preview, and mixed-merge tests
+pdf_edit_test.go        overlay writer, rotation, rendering, and edit tests
 
 docs/                   screenshots
 resources/              app icon required by MyGo

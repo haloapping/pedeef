@@ -12,9 +12,15 @@ func main() {
 	mygo.App.SetName("Pedeef")
 
 	a := &app{}
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		if a.preview != nil {
+			a.preview.discard()
+			a.preview = nil
+		}
+	})
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:     "Pedeef — PDF Merge & Split",
+			Title:     "Pedeef — PDF Merge, Split & Edit",
 			Width:     980,
 			Height:    700,
 			MinWidth:  760,

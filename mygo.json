@@ -7,7 +7,7 @@
   "license": "MIT",
   "out": "build",
   "linux": {
-    "comment": "Merge and split PDF files on your device."
+    "comment": "Merge, split, and edit PDFs on your device."
   },
   "ios": { "minimumSystemVersion": "17.0" },
   "android": { "minSdk": 26 }

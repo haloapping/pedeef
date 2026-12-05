@@ -16,6 +16,7 @@ import (
 const (
 	modeMerge = iota
 	modeSplit
+	modeEdit
 )
 
 const (
@@ -23,10 +24,11 @@ const (
 	splitCustomRanges
 )
 
-type pdfFile struct {
+type sourceFile struct {
 	ID    int
 	Path  string
 	Name  string
+	Kind  fileKind
 	Pages int
 	Size  int64
 }
@@ -69,14 +71,17 @@ type app struct {
 
 	mode int
 
-	mergeFiles []pdfFile
+	mergeFiles []sourceFile
 	mergeList  ui.ListState
 	nextID     int
 
-	splitFile  *pdfFile
+	splitFile  *sourceFile
 	splitMode  int
 	rangeInput string
 
+	preview           *preparedMerge
+	previewList       ui.ListState
+	edit              *editState
 	busy              bool
 	job               *jobStatus
 	feedback          *feedback
@@ -87,6 +92,11 @@ var pdfFilter = mygo.FileFilter{
 	Name:       "PDF documents",
 	Extensions: []string{"pdf"},
 	MIMETypes:  []string{"application/pdf"},
+}
+
+var mergeFilter = mygo.FileFilter{
+	Name:       "PDFs, documents, and images",
+	Extensions: mergeFileExtensions,
 }
 
 var zipFilter = mygo.FileFilter{
@@ -139,18 +149,22 @@ func (a *app) reportProgress(job *jobStatus) Progress {
 }
 
 func (a *app) openFiles(mode int) {
-	if a.busy || a.win == nil {
+	if a.busy || a.preview != nil || a.win == nil {
 		return
 	}
-	job := a.startJob("Choose PDFs")
+	stage, title, filter := "Choose PDFs", "Choose a PDF to split", pdfFilter
+	if mode == modeMerge {
+		stage, title, filter = "Choose files", "Choose files to merge", mergeFilter
+	}
+	job := a.startJob(stage)
 	if job == nil {
 		return
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:   a.win,
-			Title:    "Choose PDF files",
-			Filters:  []mygo.FileFilter{pdfFilter},
+			Title:    title,
+			Filters:  []mygo.FileFilter{filter},
 			Multiple: mode == modeMerge,
 		})
 		if err != nil {
@@ -168,10 +182,10 @@ func (a *app) openFiles(mode int) {
 }
 
 func (a *app) acceptDropped(paths []string, mode int) {
-	if a.busy || a.win == nil || len(paths) == 0 {
+	if a.busy || a.preview != nil || a.win == nil || len(paths) == 0 {
 		return
 	}
-	job := a.startJob("Reading PDFs")
+	job := a.startJob("Reading files")
 	if job == nil {
 		return
 	}
@@ -179,16 +193,30 @@ func (a *app) acceptDropped(paths []string, mode int) {
 }
 
 func (a *app) loadPaths(job *jobStatus, mode int, paths []string) {
-	var added []pdfFile
+	var added []sourceFile
 	var problems []string
 	for i, path := range paths {
 		job.set(fmt.Sprintf("Reading file %d of %d", i+1, len(paths)), i, len(paths))
 		if a.win != nil {
 			a.win.Invalidate()
 		}
-		file, err := inspectPDF(path)
+		name := filepath.Base(path)
+		if mode == modeSplit {
+			kind, ok := kindForPath(path)
+			if !ok || kind != kindPDF {
+				problems = append(problems, fmt.Sprintf("%s isn't a PDF. Split only handles PDF files.", name))
+				continue
+			}
+		}
+		var file sourceFile
+		var err error
+		if mode == modeMerge {
+			file, err = inspectInput(path)
+		} else {
+			file, err = inspectPDF(path)
+		}
 		if err != nil {
-			problems = append(problems, friendlyReadError(filepath.Base(path), err))
+			problems = append(problems, friendlyReadError(name, err))
 			continue
 		}
 		added = append(added, file)
@@ -230,23 +258,50 @@ func (a *app) setProblems(title string, problems []string) {
 	a.feedback = &feedback{Kind: feedbackError, Title: title, Detail: detail}
 }
 
-func inspectPDF(path string) (pdfFile, error) {
+func inspectPDF(path string) (sourceFile, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return pdfFile{}, err
+		return sourceFile{}, err
 	}
 	if info.IsDir() {
-		return pdfFile{}, fmt.Errorf("it is a folder, not a PDF")
+		return sourceFile{}, fmt.Errorf("it is a folder")
 	}
 	doc, err := Inspect(path)
 	if err != nil {
-		return pdfFile{}, err
+		return sourceFile{}, err
 	}
-	return pdfFile{
+	return sourceFile{
 		Path:  path,
 		Name:  filepath.Base(path),
+		Kind:  kindPDF,
 		Pages: doc.Pages,
 		Size:  info.Size(),
+	}, nil
+}
+
+func inspectInput(path string) (sourceFile, error) {
+	kind, ok := kindForPath(path)
+	if !ok {
+		return sourceFile{}, errUnsupportedFile
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return sourceFile{}, err
+	}
+	if info.IsDir() {
+		return sourceFile{}, fmt.Errorf("it is a folder")
+	}
+	if kind == kindPDF {
+		return inspectPDF(path)
+	}
+	if _, err := findOfficeConverter(); err != nil {
+		return sourceFile{}, err
+	}
+	return sourceFile{
+		Path: path,
+		Name: filepath.Base(path),
+		Kind: kind,
+		Size: info.Size(),
 	}, nil
 }
 
@@ -258,6 +313,10 @@ func friendlyReadError(name string, err error) string {
 		return name + " uses a PDF feature this app can't read. Try exporting it again from the app that made it."
 	case errors.Is(err, ErrCorrupt):
 		return name + " is damaged or isn't a PDF."
+	case errors.Is(err, errNoOfficeConverter):
+		return name + " needs LibreOffice. Install LibreOffice, or set PEDEEF_SOFFICE to its executable."
+	case errors.Is(err, errUnsupportedFile):
+		return name + " isn't a file type this app can merge."
 	case errors.Is(err, os.ErrPermission):
 		return name + " can't be read because of file permissions."
 	default:
@@ -265,15 +324,42 @@ func friendlyReadError(name string, err error) string {
 	}
 }
 
-func (a *app) beginMerge() {
-	if a.busy || len(a.mergeFiles) < 2 || a.win == nil {
+// beginPreview converts non-PDF inputs and reads every resulting PDF, so the
+// preview can show exact output page ranges before anything is saved.
+func (a *app) beginPreview() {
+	if a.busy || a.preview != nil || len(a.mergeFiles) < 2 || a.win == nil {
 		return
 	}
-	paths := make([]string, len(a.mergeFiles))
-	for i, file := range a.mergeFiles {
-		paths[i] = file.Path
+	files := append([]sourceFile(nil), a.mergeFiles...)
+	job := a.startJob("Preparing preview")
+	if job == nil {
+		return
 	}
-	defaultName := filepath.Join(filepath.Dir(a.mergeFiles[0].Path), "merged.pdf")
+	go func() {
+		progress := a.reportProgress(job)
+		prepared, err := prepareMerge(files, progress)
+		if err != nil {
+			a.finishJob(job, func() {
+				a.feedback = &feedback{Kind: feedbackError, Title: "Couldn't prepare the merge preview", Detail: friendlyMergeError(err)}
+			})
+			return
+		}
+		a.finishJob(job, func() {
+			a.previewList = ui.ListState{}
+			a.preview = prepared
+		})
+	}()
+}
+
+// beginSaveMerge asks for the destination and writes the already prepared
+// PDFs without converting anything a second time.
+func (a *app) beginSaveMerge() {
+	if a.busy || a.preview == nil || a.win == nil || len(a.preview.entries) == 0 {
+		return
+	}
+	prepared := a.preview
+	files := len(prepared.entries)
+	defaultName := filepath.Join(filepath.Dir(prepared.entries[0].File.Path), "merged.pdf")
 	job := a.startJob("Choose where to save")
 	if job == nil {
 		return
@@ -281,7 +367,7 @@ func (a *app) beginMerge() {
 	go func() {
 		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 			Parent:      a.win,
-			Title:       "Merge PDFs",
+			Title:       "Merge files into one PDF",
 			DefaultPath: defaultName,
 			Filters:     []mygo.FileFilter{pdfFilter},
 			ButtonLabel: "Merge",
@@ -298,20 +384,93 @@ func (a *app) beginMerge() {
 		}
 		path = ensurePDFExtension(path)
 		progress := a.reportProgress(job)
-		progress("Merging PDFs", 0, 0)
-		res, err := Merge(paths, path, progress)
+		res, err := prepared.merge(path, progress)
 		if err != nil {
 			a.finishJob(job, func() {
-				a.feedback = &feedback{Kind: feedbackError, Title: "Couldn't merge the PDFs", Detail: friendlyOperationError(err)}
+				a.feedback = &feedback{Kind: feedbackError, Title: "Couldn't merge the files", Detail: friendlyMergeError(err)}
 			})
 			return
 		}
 		a.finishJob(job, func() {
+			if a.preview == prepared {
+				a.preview = nil
+			}
+			prepared.discard()
 			a.feedback = &feedback{
 				Kind:   feedbackSuccess,
-				Title:  fmt.Sprintf("Merged %s", plural(len(paths), "PDF", "PDFs")),
+				Title:  fmt.Sprintf("Merged %s", plural(files, "file", "files")),
 				Detail: fmt.Sprintf("%s · %s · %s", plural(res.Pages, "page", "pages"), filepath.Base(path), formatBytes(res.Bytes)),
 				Reveal: path,
+			}
+		})
+	}()
+}
+
+func (a *app) reorderPreview(rows []int, to int) {
+	if a.busy || a.preview == nil || len(rows) == 0 {
+		return
+	}
+	a.preview.move(rows[0], to)
+	// Keep Back consistent with what the preview and the saved PDF use.
+	for i := 0; i < len(a.mergeFiles) && i < len(a.preview.entries); i++ {
+		a.mergeFiles[i] = a.preview.entries[i].File
+	}
+}
+
+func (a *app) closePreview() {
+	if a.busy || a.preview == nil {
+		return
+	}
+	a.preview.discard()
+	a.preview = nil
+	a.feedback = nil
+}
+
+// openMergedPreview writes the prepared pages to a temporary PDF and opens it
+// in the desktop's PDF viewer, so the user can inspect real page content
+// before choosing the final destination.
+func (a *app) openMergedPreview() {
+	if a.busy || a.preview == nil || a.win == nil {
+		return
+	}
+	prepared := a.preview
+	job := a.startJob("Creating PDF preview")
+	if job == nil {
+		return
+	}
+	go func() {
+		f, err := os.CreateTemp("", "pedeef-preview-*.pdf")
+		if err != nil {
+			a.finishJob(job, func() {
+				a.feedback = &feedback{Kind: feedbackError, Title: "Couldn't create the PDF preview", Detail: err.Error()}
+			})
+			return
+		}
+		path := f.Name()
+		_ = f.Close()
+		progress := a.reportProgress(job)
+		res, err := prepared.merge(path, progress)
+		if err != nil {
+			_ = os.Remove(path)
+			a.finishJob(job, func() {
+				a.feedback = &feedback{Kind: feedbackError, Title: "Couldn't create the PDF preview", Detail: friendlyMergeError(err)}
+			})
+			return
+		}
+		_ = res
+		a.finishJob(job, func() {
+			if a.preview != prepared {
+				_ = os.Remove(path)
+				return
+			}
+			if prepared.previewPath != "" {
+				_ = os.Remove(prepared.previewPath)
+			}
+			prepared.previewPath = path
+			if err := mygo.Shell.OpenPath(path); err != nil {
+				_ = os.Remove(path)
+				prepared.previewPath = ""
+				a.feedback = &feedback{Kind: feedbackError, Title: "Couldn't open a PDF viewer", Detail: err.Error()}
 			}
 		})
 	}()
@@ -431,7 +590,7 @@ func (a *app) reorderMerge(rows []int, to int) {
 		return
 	}
 	item := a.mergeFiles[from]
-	next := append([]pdfFile(nil), a.mergeFiles[:from]...)
+	next := append([]sourceFile(nil), a.mergeFiles[:from]...)
 	next = append(next, a.mergeFiles[from+1:]...)
 	if to > from {
 		to--
@@ -442,7 +601,7 @@ func (a *app) reorderMerge(rows []int, to int) {
 	if to > len(next) {
 		to = len(next)
 	}
-	next = append(next, pdfFile{})
+	next = append(next, sourceFile{})
 	copy(next[to+1:], next[to:])
 	next[to] = item
 	a.mergeFiles = next
@@ -456,14 +615,6 @@ func (a *app) clearSplit() {
 	a.rangeInput = ""
 	a.splitMode = splitEveryPage
 	a.feedback = nil
-}
-
-func (a *app) totalMergePages() int {
-	total := 0
-	for _, file := range a.mergeFiles {
-		total += file.Pages
-	}
-	return total
 }
 
 func (a *app) totalMergeBytes() int64 {
@@ -488,8 +639,16 @@ func ensureZIPExtension(path string) string {
 	return path + ".zip"
 }
 
+func friendlyMergeError(err error) string {
+	return friendlyOperationError(err)
+}
+
 func friendlyOperationError(err error) string {
 	switch {
+	case errors.Is(err, errNoOfficeConverter):
+		return "LibreOffice is required to convert documents and images. Install it, then try again."
+	case errors.Is(err, errUnsupportedFile):
+		return "One of the files is not a supported document or image."
 	case errors.Is(err, ErrEncrypted):
 		return "One of the PDFs is password-protected. Remove its password and try again."
 	case errors.Is(err, ErrUnsupported):

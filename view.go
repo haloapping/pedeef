@@ -30,7 +30,11 @@ func (a *app) view(c *ui.Context) {
 		pad = 22
 	}
 	c.OnShortcut(ui.Cmd, ui.KeyO, func() {
-		if a.busy {
+		if a.busy || a.preview != nil {
+			return
+		}
+		if a.mode == modeEdit {
+			a.openEditPDF()
 			return
 		}
 		a.openFiles(a.mode)
@@ -53,11 +57,11 @@ func (a *app) header(c *ui.Context, t *ui.Theme) {
 		})
 		ui.Column(c).Gap(0).Justify(ui.Center).Children(func() {
 			ui.Text(c, "Pedeef").FontSize(15).Bold().SingleLine()
-			ui.Text(c, "Merge & split PDFs").FontSize(11).TextColor(t.TextMuted).SingleLine()
+			ui.Text(c, "Merge, split & edit PDFs").FontSize(11).TextColor(t.TextMuted).SingleLine()
 		})
 		ui.Spacer(c)
-		mode := ui.Segmented(c, &a.mode, "Merge", "Split").
-			FillEqually().Width(190).Label("Mode").Disabled(a.busy)
+		mode := ui.Segmented(c, &a.mode, "Merge", "Split", "Edit").
+			FillEqually().Width(285).Label("Mode").Disabled(a.busy || a.preview != nil)
 		if mode.Changed() {
 			a.feedback = nil
 		}
@@ -68,19 +72,29 @@ func (a *app) main(c *ui.Context, t *ui.Theme, width float32) {
 	ui.Column(c).Role(ui.RoleMain).Grow(1).Gap(12).Children(func() {
 		a.heading(c, t, width)
 		a.feedbackBanner(c, t)
+		if a.preview != nil {
+			a.previewBody(c, t)
+			return
+		}
 		switch a.mode {
 		case modeMerge:
 			a.mergeBody(c, t)
 		case modeSplit:
 			a.splitBody(c, t)
+		case modeEdit:
+			a.editBody(c, t)
 		}
 	})
 }
 
 func (a *app) heading(c *ui.Context, t *ui.Theme, width float32) {
-	title, subtitle := "Merge PDFs", "Combine files in exactly the order you want."
-	if a.mode == modeSplit {
+	title, subtitle := "Merge files", "Combine PDFs, documents, and images into one PDF."
+	if a.preview != nil {
+		title, subtitle = "Merge preview", "Review page ranges, drag files to reorder, then save or open the PDF."
+	} else if a.mode == modeSplit {
 		title, subtitle = "Split a PDF", "Save every page, or custom page ranges, in a single ZIP archive."
+	} else if a.mode == modeEdit {
+		title, subtitle = "Edit a PDF", "Add text, images, and signatures without changing the original page layout."
 	}
 	ui.Row(c).AlignItems(ui.Center).Gap(16).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
@@ -144,17 +158,17 @@ func (a *app) mergeBody(c *ui.Context, t *ui.Theme) {
 				hintColor := t.TextMuted
 				hintIcon := iconGrip
 				if len(a.mergeFiles) == 1 {
-					hint = "Add one more PDF to merge"
+					hint = "Add one more file to merge"
 					hintIcon = iconPlus
 				}
 				if over {
-					hint = "Drop to add PDFs"
+					hint = "Drop to add files"
 					hintColor = t.Accent
 				}
 				ui.Icon(c, hintIcon).Size(12, 12).TextColor(hintColor)
 				ui.Text(c, hint).FontSize(11.5).TextColor(hintColor).SingleLine()
 				ui.Spacer(c)
-				a.addPDFsButton(c, modeMerge)
+				a.addFilesButton(c, modeMerge)
 				ui.Button(c, "Clear").OnClick(a.clearMerge).Disabled(a.busy)
 			})
 			a.mergeListCard(c, t, over)
@@ -199,8 +213,7 @@ func (a *app) mergeRow(c *ui.Context, t *ui.Theme, i int) {
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 			ui.Text(c, file.Name).FontSize(13).SingleLine().Tooltip(file.Name)
-			ui.Textf(c, "%s · %s", plural(file.Pages, "page", "pages"), formatBytes(file.Size)).
-				FontSize(11).TextColor(t.TextMuted).SingleLine()
+			ui.Text(c, file.meta()).FontSize(11).TextColor(t.TextMuted).SingleLine()
 		})
 		a.iconButton(c, mergeRowKey{file.ID, mergeActionUp}, "Move up", "Move up", iconChevronUp,
 			a.busy || i == 0, false, func() { a.moveMerge(i, -1) })
@@ -211,8 +224,8 @@ func (a *app) mergeRow(c *ui.Context, t *ui.Theme, i int) {
 	})
 }
 
-func (a *app) addPDFsButton(c *ui.Context, mode int) {
-	label := "Add PDFs"
+func (a *app) addFilesButton(c *ui.Context, mode int) {
+	label := "Add files"
 	if mode == modeSplit {
 		label = "Choose another PDF"
 	}
@@ -225,9 +238,9 @@ func (a *app) addPDFsButton(c *ui.Context, mode int) {
 }
 
 func (a *app) emptyState(c *ui.Context, t *ui.Theme, mode int) {
-	title := "Drop PDFs here"
-	subtitle := "Choose a few files, or drag them from your desktop."
-	buttonLabel := "Choose PDFs"
+	title := "Drop files here"
+	subtitle := "PDFs, Word, Excel, images, and more. Choose files or drag them in."
+	buttonLabel := "Choose files"
 	if mode == modeSplit {
 		title = "Drop a PDF here"
 		subtitle = "Choose one file; its pages will be saved in a ZIP archive."
@@ -260,6 +273,10 @@ func (a *app) emptyState(c *ui.Context, t *ui.Theme, mode int) {
 			ui.Text(c, "Files are processed on your device. Nothing is uploaded.").
 				FontSize(11).TextColor(t.TextMuted).SingleLine()
 		})
+		if mode == modeMerge {
+			ui.Text(c, "Word, Excel, presentation, and image files convert with LibreOffice.").
+				FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+		}
 	})
 	if files := zone.DroppedFiles(); len(files) > 0 {
 		a.acceptDropped(files, mode)
@@ -300,10 +317,9 @@ func (a *app) splitFileCard(c *ui.Context, t *ui.Theme, over bool) {
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 			ui.Text(c, a.splitFile.Name).FontSize(14).SingleLine().Tooltip(a.splitFile.Name)
-			ui.Textf(c, "%s · %s", plural(a.splitFile.Pages, "page", "pages"), formatBytes(a.splitFile.Size)).
-				FontSize(11.5).TextColor(t.TextMuted).SingleLine()
+			ui.Text(c, a.splitFile.meta()).FontSize(11.5).TextColor(t.TextMuted).SingleLine()
 		})
-		a.addPDFsButton(c, modeSplit)
+		a.addFilesButton(c, modeSplit)
 		a.iconButton(c, "clear-split", "Remove PDF", "Remove PDF", iconX, a.busy, true, a.clearSplit)
 	})
 }
@@ -348,9 +364,83 @@ func (a *app) splitOptionsCard(c *ui.Context, t *ui.Theme) {
 	})
 }
 
+func (a *app) previewBody(c *ui.Context, t *ui.Theme) {
+	prepared := a.preview
+	ui.Column(c).Grow(1).Gap(11).Children(func() {
+		ui.Row(c).Padding(13, 14).Gap(11).Radius(11).Background(t.Surface).
+			Border(1, t.Border).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(42, 42).Radius(10).Background(t.Accent.Alpha(0.10)).Center().Children(func() {
+				ui.Icon(c, iconMerge).Size(21, 21).TextColor(t.Accent)
+			})
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Textf(c, "One PDF · %s", plural(prepared.pages, "page", "pages")).
+					FontSize(14).Bold().SingleLine()
+				ui.Textf(c, "%s · %s", plural(len(prepared.entries), "file", "files"),
+					formatBytes(prepared.sourceBytes())).FontSize(11.5).TextColor(t.TextMuted).SingleLine()
+			})
+			ui.Button(c, "Open PDF preview").Disabled(a.busy).OnClick(a.openMergedPreview)
+		})
+		card := ui.Column(c).Grow(1).Clip().Radius(11).Background(t.Surface).
+			Border(1, t.Border)
+		card.Children(func() {
+			a.previewList.Key = func(i int) any { return prepared.entries[i].File.ID }
+			a.previewList.Label = func(i int) string { return prepared.entries[i].File.Name }
+			a.previewList.Reorder = nil
+			if !a.busy {
+				a.previewList.Reorder = a.reorderPreview
+			}
+			ui.List(c, &a.previewList, len(prepared.entries), func(i int) {
+				a.previewRow(c, t, i, prepared.entries[i])
+			}).Grow(1).Padding(6)
+		})
+	})
+}
+
+func (a *app) previewRow(c *ui.Context, t *ui.Theme, i int, entry previewEntry) {
+	row := ui.Row(c).Padding(7, 9).Gap(9).Radius(7).AlignItems(ui.Center)
+	if row.Hovered() {
+		row.Background(t.SurfaceHover)
+	}
+	row.Children(func() {
+		ui.Icon(c, iconGrip).Size(13, 13).TextColor(t.TextMuted).Opacity(0.55)
+		ui.Box(c).Size(22, 22).Radius(6).Background(t.Background).Center().Children(func() {
+			ui.Textf(c, "%d", i+1).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		})
+		ui.Box(c).Size(34, 34).Radius(8).Background(t.Accent.Alpha(0.10)).Center().Children(func() {
+			ui.Icon(c, iconFile).Size(17, 17).TextColor(t.Accent)
+		})
+		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+			ui.Text(c, entry.File.Name).FontSize(13).SingleLine().Tooltip(entry.File.Name)
+			ui.Textf(c, "%s · %s", entry.File.Kind.label(), formatBytes(entry.File.Size)).
+				FontSize(11).TextColor(t.TextMuted).SingleLine()
+		})
+		ui.Box(c).Padding(4, 8).Radius(6).Background(t.Accent.Alpha(0.10)).Center().Children(func() {
+			ui.Text(c, entry.pageRange()).FontSize(11).TextColor(t.Accent).SingleLine()
+		})
+	})
+}
+
+func (a *app) previewFooter(c *ui.Context, t *ui.Theme) {
+	prepared := a.preview
+	ui.Column(c).Role(ui.RoleContentInfo).Gap(9).Children(func() {
+		ui.Divider(c)
+		ui.Row(c).Height(36).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Textf(c, "%s · %s", plural(prepared.pages, "page", "pages"),
+				plural(len(prepared.entries), "file", "files")).
+				FontSize(12).TextColor(t.TextMuted).Grow(1).MinWidth(0).SingleLine()
+			ui.Button(c, "Back").OnClick(a.closePreview)
+			ui.PrimaryButton(c, "Merge & Save").OnClick(a.beginSaveMerge)
+		})
+	})
+}
+
 func (a *app) footer(c *ui.Context, t *ui.Theme) {
 	if a.busy {
 		a.busyFooter(c, t)
+		return
+	}
+	if a.preview != nil {
+		a.previewFooter(c, t)
 		return
 	}
 	switch a.mode {
@@ -358,7 +448,7 @@ func (a *app) footer(c *ui.Context, t *ui.Theme) {
 		if len(a.mergeFiles) == 0 {
 			return
 		}
-		a.actionFooter(c, t, a.mergeSummary(), a.mergeButtonLabel(), len(a.mergeFiles) >= 2, a.beginMerge)
+		a.actionFooter(c, t, a.mergeSummary(), a.mergeButtonLabel(), len(a.mergeFiles) >= 2, a.beginPreview)
 	case modeSplit:
 		if a.splitFile == nil {
 			return
@@ -369,6 +459,8 @@ func (a *app) footer(c *ui.Context, t *ui.Theme) {
 			summary = rangesSummary(ranges)
 		}
 		a.actionFooter(c, t, summary, "Split to ZIP", err == nil, a.beginSplit)
+	case modeEdit:
+		a.editFooter(c, t)
 	}
 }
 
@@ -409,18 +501,21 @@ func (a *app) busyFooter(c *ui.Context, t *ui.Theme) {
 	})
 }
 
+func (f sourceFile) meta() string {
+	if f.Kind == kindPDF {
+		return fmt.Sprintf("PDF · %s · %s", plural(f.Pages, "page", "pages"), formatBytes(f.Size))
+	}
+	return fmt.Sprintf("%s · %s", f.Kind.label(), formatBytes(f.Size))
+}
+
 func (a *app) mergeSummary() string {
-	return fmt.Sprintf("%s · %s · %s",
-		plural(len(a.mergeFiles), "PDF", "PDFs"),
-		plural(a.totalMergePages(), "page", "pages"),
+	return fmt.Sprintf("%s · %s",
+		plural(len(a.mergeFiles), "file", "files"),
 		formatBytes(a.totalMergeBytes()))
 }
 
 func (a *app) mergeButtonLabel() string {
-	if len(a.mergeFiles) < 2 {
-		return "Merge PDFs"
-	}
-	return fmt.Sprintf("Merge %d PDFs", len(a.mergeFiles))
+	return "Preview & merge"
 }
 
 func (a *app) iconButton(c *ui.Context, key any, label, tooltip string, icon *ui.SVG, disabled, danger bool, action func()) ui.Element {

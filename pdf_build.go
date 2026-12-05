@@ -58,7 +58,14 @@ type exporter struct {
 
 const maxImportDepth = 256
 
+// pageDecorator adds content to a copied page before it is stored.
+type pageDecorator func(job pageJob, page Dict, b *builder) error
+
 func buildMerged(jobs []pageJob, onPage func(done, total int)) (*builder, error) {
+	return buildMergedWith(jobs, onPage, nil)
+}
+
+func buildMergedWith(jobs []pageJob, onPage func(done, total int), decorate pageDecorator) (*builder, error) {
 	if len(jobs) == 0 {
 		return nil, fmt.Errorf("no pages to write")
 	}
@@ -118,6 +125,11 @@ func buildMerged(jobs []pageJob, onPage func(done, total int)) (*builder, error)
 		}
 		out["Type"] = Name("Page")
 		out["Parent"] = pagesRef
+		if decorate != nil {
+			if err := decorate(job, out, b); err != nil {
+				return nil, fmt.Errorf("%s page %d: %w", job.doc.name, job.index+1, err)
+			}
+		}
 		b.set(pageRefs[i], out)
 		kids = append(kids, pageRefs[i])
 		if onPage != nil {
