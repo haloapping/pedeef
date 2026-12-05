@@ -45,6 +45,10 @@ type Document struct {
 	pageByRef map[int]int
 
 	resolvingLength map[int]bool
+	names           map[string]Value
+
+	synthetic     map[int]Value
+	nextSynthetic int
 }
 
 // Open reads and validates a PDF from disk.
@@ -91,6 +95,7 @@ func parseDocument(data []byte, name string) (*Document, error) {
 		objStms:         map[int]map[int]Value{},
 		pageByRef:       map[int]int{},
 		resolvingLength: map[int]bool{},
+		names:           make(map[string]Value, 64),
 	}
 	start, err := d.startXref()
 	if err != nil {
@@ -121,7 +126,7 @@ func (d *Document) startXref() (int, error) {
 	if idx < 0 {
 		return 0, fmt.Errorf("%w: missing startxref", ErrCorrupt)
 	}
-	p := newParser(d.data)
+	p := newParserWithNames(d.data, d.names)
 	p.pos = idx + len("startxref")
 	p.skipSpace()
 	n, ok := p.integer()
@@ -185,7 +190,7 @@ func (d *Document) loadXref(offset int, seen map[int]bool) error {
 	}
 	seen[offset] = true
 
-	p := newParser(d.data)
+	p := newParserWithNames(d.data, d.names)
 	p.pos = offset
 	p.skipSpace()
 	if p.keyword("xref") {
@@ -306,7 +311,7 @@ func (d *Document) parseXrefTable(p *parser) (Dict, error) {
 
 // readXrefStream parses an xref stream and adds the entries it describes.
 func (d *Document) readXrefStream(offset int) (Dict, error) {
-	v, err := parseIndirect(d.data, offset, nil)
+	v, err := parseIndirect(d.data, offset, nil, d.names)
 	if err != nil {
 		return nil, fmt.Errorf("cross-reference stream: %w", err)
 	}
@@ -433,6 +438,9 @@ func (d *Document) Object(num int) (Value, error) {
 	if v, ok := d.cache[num]; ok {
 		return v, nil
 	}
+	if v, ok := d.synthetic[num]; ok {
+		return v, nil
+	}
 	ent, ok := d.xref[num]
 	if !ok {
 		return nil, fmt.Errorf("%w: object %d is missing from the cross-reference table", ErrCorrupt, num)
@@ -443,7 +451,7 @@ func (d *Document) Object(num int) (Value, error) {
 		return Null{}, nil
 	case 1:
 		d.cache[num] = nil // guard against a /Length reference to self
-		v, err := parseIndirect(d.data, ent.offset, d.lengthOf)
+		v, err := parseIndirect(d.data, ent.offset, d.lengthOf, d.names)
 		if err != nil {
 			delete(d.cache, num)
 			return nil, fmt.Errorf("object %d: %w", num, err)
@@ -466,6 +474,26 @@ func (d *Document) Object(num int) (Value, error) {
 	default:
 		return nil, fmt.Errorf("%w: unknown cross-reference entry for object %d", ErrCorrupt, num)
 	}
+}
+
+// internValue gives a shared direct value an indirect object number. It lets
+// the exporter copy shared inherited resources once per source document
+// instead of once per page.
+func (d *Document) internValue(v Value) Ref {
+	if d.synthetic == nil {
+		maxNum := 0
+		for num := range d.xref {
+			if num > maxNum {
+				maxNum = num
+			}
+		}
+		d.synthetic = make(map[int]Value)
+		d.nextSynthetic = maxNum + 1
+	}
+	ref := Ref{Num: d.nextSynthetic}
+	d.nextSynthetic++
+	d.synthetic[ref.Num] = v
+	return ref
 }
 
 func (d *Document) lengthOf(ref Ref) (int, bool) {
@@ -514,7 +542,7 @@ func (d *Document) loadObjectStream(num int) error {
 		delete(d.objStms, num)
 		return fmt.Errorf("%w: object stream /First", ErrCorrupt)
 	}
-	hp := newParser(data)
+	hp := newParserWithNames(data, d.names)
 	type pair struct{ num, off int }
 	pairs := make([]pair, 0, n)
 	for i := 0; i < n; i++ {
@@ -532,7 +560,7 @@ func (d *Document) loadObjectStream(num int) error {
 	}
 	objects := make(map[int]Value, n)
 	for _, pair := range pairs {
-		p := newParser(data)
+		p := newParserWithNames(data, d.names)
 		p.pos = first + pair.off
 		v, err := p.parseValue()
 		if err != nil {
@@ -586,6 +614,32 @@ func (d *Document) loadPages() error {
 		}
 		kidsVal, hasKids := dict["Kids"]
 		if hasKids {
+			// A page tree often carries one direct Resources dictionary and
+			// one page box for every descendant page. Give them references so
+			// an output copy is shared by all pages instead of duplicated per
+			// page.
+			for _, key := range []string{"Resources", "MediaBox", "CropBox"} {
+				value, ok := dict[key]
+				if !ok || value == nil {
+					continue
+				}
+				if _, isRef := value.(Ref); isRef {
+					continue
+				}
+				if _, isNull := value.(Null); isNull {
+					continue
+				}
+				if key == "Resources" {
+					if _, isDict := value.(Dict); !isDict {
+						continue
+					}
+				} else {
+					if _, isArray := value.(Array); !isArray {
+						continue
+					}
+				}
+				dict[key] = d.internValue(value)
+			}
 			next := inherited
 			copied := false
 			for _, key := range inheritedPageKeys {

@@ -15,15 +15,79 @@ var (
 	delimiter  = [256]bool{'(': true, ')': true, '<': true, '>': true, '[': true, ']': true, '{': true, '}': true, '/': true, '%': true}
 )
 
+// commonNameValues are shared by every document. Most PDF names repeat in
+// every dictionary; returning pre-boxed values avoids a string allocation and
+// an interface allocation for each occurrence.
+var commonNameValues = map[string]Value{
+	"Annots":           Name("Annots"),
+	"BaseFont":         Name("BaseFont"),
+	"BBox":             Name("BBox"),
+	"BitsPerComponent": Name("BitsPerComponent"),
+	"Catalog":          Name("Catalog"),
+	"ColorSpace":       Name("ColorSpace"),
+	"Contents":         Name("Contents"),
+	"Count":            Name("Count"),
+	"CropBox":          Name("CropBox"),
+	"DecodeParms":      Name("DecodeParms"),
+	"DeviceGray":       Name("DeviceGray"),
+	"DeviceRGB":        Name("DeviceRGB"),
+	"Encoding":         Name("Encoding"),
+	"Filter":           Name("Filter"),
+	"FlateDecode":      Name("FlateDecode"),
+	"Font":             Name("Font"),
+	"FontDescriptor":   Name("FontDescriptor"),
+	"Form":             Name("Form"),
+	"Group":            Name("Group"),
+	"Height":           Name("Height"),
+	"Image":            Name("Image"),
+	"Length":           Name("Length"),
+	"MediaBox":         Name("MediaBox"),
+	"ObjStm":           Name("ObjStm"),
+	"Page":             Name("Page"),
+	"Pages":            Name("Pages"),
+	"Parent":           Name("Parent"),
+	"Predictor":        Name("Predictor"),
+	"ProcSet":          Name("ProcSet"),
+	"Resources":        Name("Resources"),
+	"Rotate":           Name("Rotate"),
+	"SMask":            Name("SMask"),
+	"Subtype":          Name("Subtype"),
+	"Type":             Name("Type"),
+	"Width":            Name("Width"),
+	"Widths":           Name("Widths"),
+	"XObject":          Name("XObject"),
+}
+
 type parser struct {
 	data  []byte
 	pos   int
 	depth int
 	items int
+	names map[string]Value
 }
 
 func newParser(data []byte) *parser {
 	return &parser{data: data}
+}
+
+func newParserWithNames(data []byte, names map[string]Value) *parser {
+	return &parser{data: data, names: names}
+}
+
+func (p *parser) internName(raw []byte) Value {
+	if value, ok := commonNameValues[string(raw)]; ok {
+		return value
+	}
+	if p.names == nil {
+		return Name(raw)
+	}
+	if value, ok := p.names[string(raw)]; ok {
+		return value
+	}
+	name := string(raw)
+	value := Name(name)
+	p.names[name] = value
+	return value
 }
 
 func (p *parser) errf(format string, args ...any) error {
@@ -180,11 +244,11 @@ func (p *parser) parseNumberOrRef() (Value, error) {
 				if n > 100_000_000 || gen > 65_535 {
 					return nil, p.errf("reference out of range %d %d R", n, gen)
 				}
-				return Ref{Num: n, Gen: gen}, nil
+				return boxedRef(n, gen), nil
 			}
 		}
 		p.pos = save
-		return Number(n), nil
+		return boxedNumber(n), nil
 	}
 	f, ok := parseRealToken(tok)
 	if !ok {
@@ -296,9 +360,9 @@ func (p *parser) parseName() (Value, error) {
 		p.pos++
 	}
 	if !escaped {
-		return Name(p.data[start:p.pos]), nil
+		return p.internName(p.data[start:p.pos]), nil
 	}
-	return Name(out), nil
+	return p.internName(out), nil
 }
 
 func (p *parser) parseLiteralString() (Value, error) {
@@ -491,11 +555,11 @@ func (p *parser) parseDict() (Value, error) {
 // parseIndirect parses the object whose "n g obj" starts at offset. The
 // resolveLength callback lets a stream read an indirect /Length that the
 // document's cross-reference table already knows.
-func parseIndirect(data []byte, offset int, resolveLength func(Ref) (int, bool)) (Value, error) {
+func parseIndirect(data []byte, offset int, resolveLength func(Ref) (int, bool), names map[string]Value) (Value, error) {
 	if offset < 0 || offset >= len(data) {
 		return nil, fmt.Errorf("%w: object offset %d is outside the file", ErrCorrupt, offset)
 	}
-	p := newParser(data)
+	p := newParserWithNames(data, names)
 	p.pos = offset
 	p.skipSpace()
 	if _, ok := p.integer(); !ok {

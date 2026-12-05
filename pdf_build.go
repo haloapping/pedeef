@@ -7,7 +7,27 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 )
+
+// mergeWriterPool reuses the output's 64 KiB buffer across PDF and ZIP
+// writes. The pool holds only the buffer; release drops the file reference.
+var mergeWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, 64*1024)
+	},
+}
+
+func acquireBufferedWriter(w io.Writer) *bufio.Writer {
+	buffered := mergeWriterPool.Get().(*bufio.Writer)
+	buffered.Reset(w)
+	return buffered
+}
+
+func releaseBufferedWriter(buffered *bufio.Writer) {
+	buffered.Reset(io.Discard)
+	mergeWriterPool.Put(buffered)
+}
 
 type builder struct {
 	objects map[int]Value
@@ -69,14 +89,16 @@ func buildMergedWith(jobs []pageJob, onPage func(done, total int), decorate page
 	if len(jobs) == 0 {
 		return nil, fmt.Errorf("no pages to write")
 	}
-	docs := make(map[*Document]struct{})
+	// Callers group pages by document. Count each document once without a
+	// map; if a future caller interleaves documents this only overestimates
+	// the builder's capacity hint, never its correctness.
 	objectHint := len(jobs) + 3
+	var previous *Document
 	for _, job := range jobs {
-		if _, seen := docs[job.doc]; seen {
-			continue
+		if job.doc != previous {
+			objectHint += len(job.doc.xref)
+			previous = job.doc
 		}
-		docs[job.doc] = struct{}{}
-		objectHint += len(job.doc.xref)
 	}
 	if objectHint > 2_000_000 {
 		objectHint = 2_000_000
@@ -124,14 +146,14 @@ func buildMergedWith(jobs []pageJob, onPage func(done, total int), decorate page
 			out[key] = converted
 		}
 		out["Type"] = Name("Page")
-		out["Parent"] = pagesRef
+		out["Parent"] = boxedRef(pagesRef.Num, pagesRef.Gen)
 		if decorate != nil {
 			if err := decorate(job, out, b); err != nil {
 				return nil, fmt.Errorf("%s page %d: %w", job.doc.name, job.index+1, err)
 			}
 		}
 		b.set(pageRefs[i], out)
-		kids = append(kids, pageRefs[i])
+		kids = append(kids, boxedRef(pageRefs[i].Num, pageRefs[i].Gen))
 		if onPage != nil {
 			onPage(i+1, len(jobs))
 		}
@@ -188,10 +210,16 @@ func (ex *exporter) importValue(doc *Document, v Value, depth int) (Value, error
 		}
 		return out, nil
 	case Stream:
-		out := make(Dict, len(x.Dict))
+		// /Length is written from the stream data, and most content streams
+		// have no other entries. Leave the dictionary nil until a key needs
+		// copying so those streams do not allocate an empty map each.
+		var out Dict
 		for key, item := range x.Dict {
 			if key == "Length" {
 				continue
+			}
+			if out == nil {
+				out = make(Dict, len(x.Dict))
 			}
 			converted, err := ex.importValue(doc, item, depth+1)
 			if err != nil {
@@ -216,13 +244,13 @@ func (ex *exporter) importRef(doc *Document, ref Ref, depth int) (Value, error) 
 	// drag the rest of the source document into the output.
 	if _, isPage := doc.PageIndexByRef(ref.Num); isPage {
 		if dest, ok := ex.pageRefs[objectKey{doc, ref.Num}]; ok {
-			return dest, nil
+			return boxedRef(dest.Num, dest.Gen), nil
 		}
 		return Null{}, nil
 	}
 	key := objectKey{doc, ref.Num}
 	if dest, ok := ex.refs[key]; ok {
-		return dest, nil
+		return boxedRef(dest.Num, dest.Gen), nil
 	}
 	dest := ex.b.alloc()
 	ex.refs[key] = dest // reserve before descending, so cycles terminate
@@ -235,7 +263,7 @@ func (ex *exporter) importRef(doc *Document, ref Ref, depth int) (Value, error) 
 		return nil, err
 	}
 	ex.b.set(dest, converted)
-	return dest, nil
+	return boxedRef(dest.Num, dest.Gen), nil
 }
 
 func (b *builder) writeTo(path string) (int64, error) {
@@ -256,7 +284,8 @@ func (b *builder) writeTo(path string) (int64, error) {
 		}
 	}()
 
-	buffered := bufio.NewWriterSize(tmp, 64*1024)
+	buffered := acquireBufferedWriter(tmp)
+	defer releaseBufferedWriter(buffered)
 	cw := &countingWriter{w: buffered}
 	if err := b.writePDF(cw); err != nil {
 		return 0, err
@@ -313,7 +342,15 @@ func (b *builder) writePDF(cw *countingWriter) error {
 	if err := cw.writeString("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"); err != nil {
 		return err
 	}
-	offsets := make([]int64, b.next)
+	// Small and medium documents keep the xref offset table on the stack;
+	// only very large outputs allocate it.
+	var localOffsets [2048]int64
+	offsets := localOffsets[:]
+	if b.next > len(localOffsets) {
+		offsets = make([]int64, b.next)
+	} else {
+		offsets = localOffsets[:b.next]
+	}
 	for id := 1; id < b.next; id++ {
 		value, ok := b.objects[id]
 		if !ok {

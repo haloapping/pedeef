@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/zip"
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -75,14 +74,18 @@ func Merge(paths []string, output string, progress Progress) (MergeResult, error
 		}
 		docs = append(docs, doc)
 	}
-	var jobs []pageJob
+	totalPages := 0
+	for _, doc := range docs {
+		totalPages += len(doc.pages)
+	}
+	if totalPages > 100_000 {
+		return MergeResult{}, fmt.Errorf("%w: too many pages to merge", ErrUnsupported)
+	}
+	jobs := make([]pageJob, 0, totalPages)
 	for _, doc := range docs {
 		for i := range doc.pages {
 			jobs = append(jobs, pageJob{doc: doc, index: i})
 		}
-	}
-	if len(jobs) > 100_000 {
-		return MergeResult{}, fmt.Errorf("%w: too many pages to merge", ErrUnsupported)
 	}
 	report(progress, "Writing pages", 0, len(jobs))
 	b, err := buildMerged(jobs, func(done, total int) {
@@ -199,7 +202,8 @@ func SplitArchive(path, archivePath string, ranges []PageRange, progress Progres
 		}
 	}()
 
-	buffered := bufio.NewWriterSize(tmp, 64*1024)
+	buffered := acquireBufferedWriter(tmp)
+	defer releaseBufferedWriter(buffered)
 	archive := &countingWriter{w: buffered}
 	zw := zip.NewWriter(archive)
 	base := splitBaseName(path)

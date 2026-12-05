@@ -94,24 +94,39 @@ go test . -run '^$' -bench 'BenchmarkMerge100Pages|BenchmarkSplitArchive' -bench
 ```
 
 On a 2019 13-inch-class x86 laptop, `BenchmarkMerge100Pages` currently runs
-at about **2.7 ms and 1.1 MB of allocations for a 300-page merge** (3 × 100
-pages, including reading and writing the files). Timings depend on the machine
-and the PDFs.
+at about **2.2 ms, 763 KB, and 2,811 allocations for a 300-page merge** (3 × 100
+pages, including reading and writing the files). Before the allocation work it
+was about 2.7 ms, 1.1 MB, and 10,359 allocations, so this is roughly 18% faster,
+31% less allocated, and 73% fewer heap objects with the same PDF engine and
+layout-preserving output. Timings depend on the machine and the PDFs.
+`BenchmarkSplitArchive` is about 0.49 ms, 83 KB, and 1,033 allocations for its
+12-page archive fixture.
 
 The hot paths are written to keep temporaries on the stack or in reusable
 fixed buffers:
 
 - PDF integers and real numbers are parsed directly from source bytes, without
-  allocating token strings or calling `strconv`.
-- Escaped names are decoded into a 64-byte stack buffer; unescaped names refer
-  directly to the source slice for their single string allocation.
+  allocating token strings or calling `strconv`. Common integers and references
+  are returned from small pre-boxed caches instead of escaping through a new
+  interface value each time.
+- Names are interned per document, and frequently used PDF names are shared
+  across documents. Escaped names are still decoded into a 64-byte stack buffer.
+- Shared inherited page-tree values (Resources, MediaBox, and CropBox) become
+  synthetic indirect objects once per document, so the exporter copies them once
+  rather than once per page. Page reference interfaces come from the boxed cache.
+- Content streams whose dictionary only holds `/Length` do not allocate a copied
+  dictionary; the length is written from the stream data.
+- Output and ZIP writers reuse a pooled 64 KiB buffer. The xref offset table uses
+  a 2,048-entry stack array for ordinary documents, falling back to the heap for
+  very large outputs. Page job slices are sized before they are built.
 - The writer formats numbers, names, hex strings, and xref entries into a
   fixed 512-byte scratch buffer. Dictionary keys sort in a 16-element stack
   array, and the output path avoids `fmt`/`strings.Builder` allocations.
 - `io.StringWriter` is used for string writes, avoiding a `[]byte` conversion
   for every object header, delimiter, and keyword.
-- Inline page-tree attributes are materialized in place, and page dictionaries
-  are copied once into the output rather than being cloned twice.
+- Inline page-tree attributes are materialized in place, and shared inherited
+  values are interned as indirect objects. Page dictionaries are copied once into
+  the output rather than being cloned twice.
 - Page slices, xref tables, object maps, reference maps, and visited maps are
   pre-sized when the document reports a reliable count.
 - Source/output identity checks use `os.SameFile` instead of walking and

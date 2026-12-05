@@ -41,6 +41,42 @@ type Ref struct {
 	Gen int
 }
 
+// Cached scalar interfaces keep common PDF numbers and references from
+// escaping to the heap each time the parser produces one. Only the boxed
+// interface headers are cached; the values themselves are immutable.
+const (
+	smallNumberCache = 1024
+	smallRefCache    = 4096
+)
+
+var (
+	cachedNumbers [smallNumberCache]Value
+	cachedRefs    [smallRefCache]Value
+)
+
+func init() {
+	for i := range cachedNumbers {
+		cachedNumbers[i] = Number(i)
+	}
+	for i := range cachedRefs {
+		cachedRefs[i] = Ref{Num: i}
+	}
+}
+
+func boxedNumber(n int) Value {
+	if uint(n) < uint(len(cachedNumbers)) {
+		return cachedNumbers[n]
+	}
+	return Number(n)
+}
+
+func boxedRef(num, gen int) Value {
+	if gen == 0 && uint(num) < uint(len(cachedRefs)) {
+		return cachedRefs[num]
+	}
+	return Ref{Num: num, Gen: gen}
+}
+
 // Stream is a PDF stream. Data is still encoded by the filters in Dict.
 type Stream struct {
 	Dict Dict

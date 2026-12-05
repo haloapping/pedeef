@@ -238,7 +238,11 @@ func TestParseObjectAndXrefStreams(t *testing.T) {
 	if !bytes.Contains(s.Data, []byte("Compressed hello")) {
 		t.Fatalf("content stream %q does not preserve the page text", s.Data)
 	}
-	if got := len(d.Pages()[0].Dict["MediaBox"].(Array)); got != 4 {
+	mediaBox, err := d.Resolve(d.Pages()[0].Dict["MediaBox"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(mediaBox.(Array)); got != 4 {
 		t.Fatalf("MediaBox has %d values", got)
 	}
 }
@@ -309,7 +313,7 @@ func TestMergePreservesOrderAndPageGeometry(t *testing.T) {
 		t.Fatalf("merged file parses as %d pages, want 3", len(d.Pages()))
 	}
 	for _, page := range d.Pages() {
-		box, err := pageBox(page.Dict)
+		box, _, err := visiblePageBox(d, page, "MediaBox")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -317,22 +321,6 @@ func TestMergePreservesOrderAndPageGeometry(t *testing.T) {
 			t.Errorf("page box is %v, want inherited 420x300", box)
 		}
 	}
-}
-
-func pageBox(d Dict) ([4]float64, error) {
-	box, ok := d["MediaBox"].(Array)
-	if !ok || len(box) != 4 {
-		return [4]float64{}, fmt.Errorf("invalid MediaBox")
-	}
-	var out [4]float64
-	for i, v := range box {
-		n, ok := AsNumber(v)
-		if !ok {
-			return out, fmt.Errorf("invalid MediaBox value")
-		}
-		out[i] = n
-	}
-	return out, nil
 }
 
 func TestMergeRefusesToOverwriteSource(t *testing.T) {
@@ -587,5 +575,35 @@ func BenchmarkSplitArchive(b *testing.B) {
 		if _, err := SplitArchive(src, out, ranges, nil); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestInheritedPageValuesAreShared(t *testing.T) {
+	d, err := parseDocument(makeClassicPDF("One", "Two", "Three"), "fixture.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := d.Pages()
+	resources, ok := pages[0].Dict["Resources"].(Ref)
+	if !ok {
+		t.Fatalf("inherited Resources is %T, want a shared reference", pages[0].Dict["Resources"])
+	}
+	mediaBox, ok := pages[0].Dict["MediaBox"].(Ref)
+	if !ok {
+		t.Fatalf("inherited MediaBox is %T, want a shared reference", pages[0].Dict["MediaBox"])
+	}
+	for i := 1; i < len(pages); i++ {
+		if got := pages[i].Dict["Resources"]; got != resources {
+			t.Errorf("page %d Resources = %v, want %v", i+1, got, resources)
+		}
+		if got := pages[i].Dict["MediaBox"]; got != mediaBox {
+			t.Errorf("page %d MediaBox = %v, want %v", i+1, got, mediaBox)
+		}
+	}
+	if _, err := d.Resolve(resources); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Resolve(mediaBox); err != nil {
+		t.Fatal(err)
 	}
 }
