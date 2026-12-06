@@ -294,8 +294,10 @@ func inspectInput(path string) (sourceFile, error) {
 	if kind == kindPDF {
 		return inspectPDF(path)
 	}
-	if _, err := findOfficeConverter(); err != nil {
-		return sourceFile{}, err
+	if !(kind == kindImage && canConvertImageNatively(path)) {
+		if _, err := findOfficeConverter(); err != nil {
+			return sourceFile{}, err
+		}
 	}
 	return sourceFile{
 		Path: path,

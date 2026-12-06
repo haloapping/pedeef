@@ -1,9 +1,12 @@
 package main
 
 import (
+	"image/color"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestKindForPath(t *testing.T) {
@@ -148,4 +151,97 @@ func TestPrepareMergePageRanges(t *testing.T) {
 	if info.Pages != 3 {
 		t.Errorf("preview output has %d pages, want 3", info.Pages)
 	}
+}
+
+func TestPlanOfficeBatchesSeparatesDuplicateStems(t *testing.T) {
+	tasks := []officeTask{
+		{index: 0, file: sourceFile{Path: "/a/Report.docx"}, stem: "Report"},
+		{index: 1, file: sourceFile{Path: "/b/report.xlsx"}, stem: "report"},
+		{index: 2, file: sourceFile{Path: "/c/Notes.docx"}, stem: "Notes"},
+	}
+	batches := planOfficeBatches(tasks, t.TempDir())
+	if len(batches) != 2 {
+		t.Fatalf("batches = %d, want 2", len(batches))
+	}
+	if len(batches[0].jobs) != 2 || len(batches[1].jobs) != 1 {
+		t.Errorf("batch sizes = %d, %d; want 2, 1", len(batches[0].jobs), len(batches[1].jobs))
+	}
+	if batches[0].jobs[0].index != 0 || batches[0].jobs[1].index != 2 || batches[1].jobs[0].index != 1 {
+		t.Errorf("unexpected batch assignment")
+	}
+}
+
+func TestPrepareMergeNativeImagesWithoutLibreOffice(t *testing.T) {
+	t.Setenv("PEDEEF_SOFFICE", filepath.Join(t.TempDir(), "missing-soffice"))
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.png")
+	second := filepath.Join(dir, "second.jpg")
+	writePNG(t, first, testImage(40, 20, color.NRGBA{R: 200, A: 255}))
+	writeJPEG(t, second, testImage(30, 60, color.NRGBA{B: 200, A: 255}))
+	files := []sourceFile{
+		{Path: first, Name: "first.png", Kind: kindImage, Size: 100},
+		{Path: second, Name: "second.jpg", Kind: kindImage, Size: 100},
+	}
+	pm, err := prepareMerge(files, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pm.discard()
+	if pm.pages != 2 || len(pm.entries) != 2 {
+		t.Fatalf("prepared %d pages / %d entries, want 2 / 2", pm.pages, len(pm.entries))
+	}
+	if pm.entries[0].File.Name != "first.png" || pm.entries[1].File.Name != "second.jpg" {
+		t.Errorf("order changed: %+v", pm.entries)
+	}
+}
+
+func TestInspectNativeImageWithoutLibreOffice(t *testing.T) {
+	t.Setenv("PEDEEF_SOFFICE", filepath.Join(t.TempDir(), "missing-soffice"))
+	path := filepath.Join(t.TempDir(), "image.png")
+	writePNG(t, path, testImage(10, 10, color.NRGBA{A: 255}))
+	file, err := inspectInput(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file.Kind != kindImage || file.Pages != 0 {
+		t.Errorf("image source = %+v", file)
+	}
+}
+
+func TestConvertOfficeFilesBatch(t *testing.T) {
+	if _, err := findOfficeConverter(); err != nil {
+		t.Skip("LibreOffice is not installed:", err)
+	}
+	dir := t.TempDir()
+	var tasks []officeTask
+	for i, name := range []string{"first.txt", "second.txt", "third.txt"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("Pedeef batch conversion "+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tasks = append(tasks, officeTask{
+			index: i,
+			file:  sourceFile{Path: path, Name: name, Kind: kindText, Size: 100},
+			stem:  strings.TrimSuffix(name, filepath.Ext(name)),
+		})
+	}
+	start := time.Now()
+	converted, err := convertOfficeFiles(tasks, dir, filepath.Join(dir, "profile"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(converted) != len(tasks) {
+		t.Fatalf("converted %d files, want %d", len(converted), len(tasks))
+	}
+	for i, task := range tasks {
+		path := converted[task.index]
+		if path == "" {
+			t.Errorf("task %d has no converted path", i)
+			continue
+		}
+		if _, err := Inspect(path); err != nil {
+			t.Errorf("task %d: %v", i, err)
+		}
+	}
+	t.Logf("converted %d files in %s", len(tasks), time.Since(start))
 }

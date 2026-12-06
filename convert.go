@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	errNoOfficeConverter = errors.New("LibreOffice is required for document and image files")
+	errNoOfficeConverter = errors.New("LibreOffice is required for this document or image file")
 	errUnsupportedFile   = errors.New("unsupported file type")
 )
 
@@ -175,9 +175,13 @@ func (p *preparedMerge) merge(output string, progress Progress) (MergeResult, er
 func prepareMerge(files []sourceFile, progress Progress) (*preparedMerge, error) {
 	pm := &preparedMerge{}
 	convertCount := 0
+	nativeCount := 0
 	for _, file := range files {
 		if file.Kind.needsConversion() {
 			convertCount++
+			if file.Kind == kindImage && canConvertImageNatively(file.Path) {
+				nativeCount++
+			}
 		}
 	}
 	if convertCount > 0 {
@@ -193,21 +197,46 @@ func prepareMerge(files []sourceFile, progress Progress) (*preparedMerge, error)
 			pm.discard()
 		}
 	}()
-	profileDir := filepath.Join(pm.tempDir, "libreoffice-profile")
-	converted := 0
-	for _, file := range files {
-		pdfPath := file.Path
-		if file.Kind.needsConversion() {
-			converted++
-			report(progress, fmt.Sprintf("Converting %s (%d/%d)", file.Name, converted, convertCount), converted-1, convertCount)
-			outDir := filepath.Join(pm.tempDir, fmt.Sprintf("pdf-%d", converted))
-			var err error
-			pdfPath, err = convertToPDF(file.Path, outDir, profileDir)
-			if err != nil {
+	pdfPaths := make([]string, len(files))
+	officeJobList := make([]officeTask, 0, convertCount)
+	nativeDone := 0
+	for i, file := range files {
+		if !file.Kind.needsConversion() {
+			pdfPaths[i] = file.Path
+			continue
+		}
+		if file.Kind == kindImage && canConvertImageNatively(file.Path) {
+			nativeDone++
+			report(progress, fmt.Sprintf("Embedding image %s (%d/%d)", file.Name, nativeDone, nativeCount), nativeDone-1, nativeCount)
+			out := filepath.Join(pm.tempDir, fmt.Sprintf("image-%d.pdf", i))
+			if _, err := imageToPDF(file.Path, out); err != nil {
 				return nil, fmt.Errorf("%s couldn't be converted to PDF: %w", file.Name, err)
 			}
+			pdfPaths[i] = out
+			continue
 		}
-		info, err := Inspect(pdfPath)
+		stem := strings.TrimSuffix(filepath.Base(file.Path), filepath.Ext(file.Path))
+		if stem == "" {
+			stem = "document"
+		}
+		officeJobList = append(officeJobList, officeTask{index: i, file: file, stem: stem})
+	}
+	if len(officeJobList) > 0 {
+		profileDir := filepath.Join(pm.tempDir, "libreoffice-profile")
+		converted, err := convertOfficeFiles(officeJobList, pm.tempDir, profileDir, progress)
+		if err != nil {
+			return nil, err
+		}
+		for index, path := range converted {
+			pdfPaths[index] = path
+		}
+	}
+	report(progress, "Reading pages", 0, len(files))
+	for i, file := range files {
+		if pdfPaths[i] == "" {
+			return nil, fmt.Errorf("%s wasn't converted", file.Name)
+		}
+		info, err := Inspect(pdfPaths[i])
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", file.Name, err)
 		}
@@ -217,7 +246,7 @@ func prepareMerge(files []sourceFile, progress Progress) (*preparedMerge, error)
 			StartPage: pm.pages + 1,
 		})
 		pm.pages += info.Pages
-		pm.pdfPaths = append(pm.pdfPaths, pdfPath)
+		pm.pdfPaths = append(pm.pdfPaths, pdfPaths[i])
 	}
 	success = true
 	return pm, nil
@@ -283,6 +312,158 @@ func findOfficeConverter() (string, error) {
 
 const officeConversionTimeout = 3 * time.Minute
 
+var errOfficeConversionTimeout = errors.New("LibreOffice conversion timed out")
+
+type officeTask struct {
+	index int
+	file  sourceFile
+	stem  string
+}
+
+type officeBatch struct {
+	outDir string
+	jobs   []officeTask
+	stems  map[string]struct{}
+	inputs []string
+}
+
+// planOfficeBatches packs conversions into LibreOffice runs whose output names
+// cannot collide. Documents with the same base name go into different runs.
+func planOfficeBatches(tasks []officeTask, tempDir string) []officeBatch {
+	var batches []officeBatch
+	for _, task := range tasks {
+		key := strings.ToLower(task.stem)
+		placed := false
+		for i := range batches {
+			if _, exists := batches[i].stems[key]; exists {
+				continue
+			}
+			batches[i].jobs = append(batches[i].jobs, task)
+			batches[i].stems[key] = struct{}{}
+			batches[i].inputs = append(batches[i].inputs, task.file.Path)
+			placed = true
+			break
+		}
+		if placed {
+			continue
+		}
+		batch := officeBatch{
+			outDir: filepath.Join(tempDir, fmt.Sprintf("libreoffice-%d", len(batches))),
+			jobs:   []officeTask{task},
+			stems:  map[string]struct{}{key: {}},
+			inputs: []string{task.file.Path},
+		}
+		batches = append(batches, batch)
+	}
+	return batches
+}
+
+// convertOfficeFiles converts all LibreOffice-backed inputs in as few
+// processes as possible. A missing output is retried alone so a bad file does
+// not hide the reason or discard the files that did convert.
+func convertOfficeFiles(tasks []officeTask, tempDir, profileDir string, progress Progress) (map[int]string, error) {
+	converted := make(map[int]string, len(tasks))
+	if len(tasks) == 0 {
+		return converted, nil
+	}
+	converter, err := findOfficeConverter()
+	if err != nil {
+		return nil, err
+	}
+	batches := planOfficeBatches(tasks, tempDir)
+	for bi := range batches {
+		batch := &batches[bi]
+		report(progress, fmt.Sprintf("Converting %s with LibreOffice", plural(len(batch.jobs), "file", "files")), bi, len(batches))
+		timeout := officeConversionTimeout * time.Duration(len(batch.jobs))
+		if timeout > 20*time.Minute {
+			timeout = 20 * time.Minute
+		}
+		output, batchErr := runLibreOffice(converter, batch.inputs, batch.outDir, profileDir, timeout)
+		if errors.Is(batchErr, errOfficeConversionTimeout) {
+			return nil, batchErr
+		}
+		for ji, task := range batch.jobs {
+			if pdf, ok := findPDFForStem(batch.outDir, task.stem); ok {
+				converted[task.index] = pdf
+				continue
+			}
+			report(progress, "Converting "+task.file.Name, 0, 0)
+			retryDir := filepath.Join(tempDir, fmt.Sprintf("retry-%d-%d", bi, ji))
+			pdf, singleErr := convertToPDF(task.file.Path, retryDir, profileDir)
+			if singleErr != nil {
+				if batchErr != nil {
+					return nil, fmt.Errorf("%s couldn't be converted to PDF: %v (LibreOffice: %s)",
+						task.file.Name, singleErr, commandOutput(output, batchErr))
+				}
+				return nil, fmt.Errorf("%s couldn't be converted to PDF: %w", task.file.Name, singleErr)
+			}
+			converted[task.index] = pdf
+		}
+	}
+	return converted, nil
+}
+
+func libreOfficeArgs(profileDir, outputDir string, inputs []string) []string {
+	args := []string{
+		"--headless",
+		"--norestore",
+		"--invisible",
+		"--nodefault",
+		"--nofirststartwizard",
+		"--nolockcheck",
+		"-env:UserInstallation=" + officeProfileURL(profileDir),
+		"--convert-to", "pdf",
+		"--outdir", outputDir,
+	}
+	return append(args, inputs...)
+}
+
+func runLibreOffice(converter string, inputs []string, outputDir, profileDir string, timeout time.Duration) ([]byte, error) {
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create conversion folder: %w", err)
+	}
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create LibreOffice profile: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, converter, libreOfficeArgs(profileDir, outputDir, inputs)...)
+	hideWindow(cmd)
+	if runtime.GOOS == "linux" {
+		cmd.Env = append(os.Environ(), "SAL_USE_VCLPLUGIN=svp")
+	}
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return output, fmt.Errorf("%w after %s", errOfficeConversionTimeout, timeout)
+	}
+	return output, err
+}
+
+func findPDFForStem(dir, stem string) (string, bool) {
+	candidate := filepath.Join(dir, stem+".pdf")
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Size() > 0 {
+		return candidate, true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".pdf") {
+			continue
+		}
+		nameStem := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		if !strings.EqualFold(nameStem, stem) {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Size() > 0 {
+			return filepath.Join(dir, entry.Name()), true
+		}
+	}
+	return "", false
+}
+
 // convertToPDF converts one input file to a PDF in outputDir. Each conversion
 // gets its own output directory, so two sources with the same base name do
 // not collide.
@@ -291,39 +472,13 @@ func convertToPDF(input, outputDir, profileDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(outputDir, 0o755); err != nil {
-		return "", fmt.Errorf("create conversion folder: %w", err)
-	}
-	if err := os.MkdirAll(profileDir, 0o700); err != nil {
-		return "", fmt.Errorf("create LibreOffice profile: %w", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), officeConversionTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, converter,
-		"--headless",
-		"--norestore",
-		"--invisible",
-		"--nodefault",
-		"--nofirststartwizard",
-		"--nolockcheck",
-		"-env:UserInstallation="+officeProfileURL(profileDir),
-		"--convert-to", "pdf",
-		"--outdir", outputDir,
-		input,
-	)
-	hideWindow(cmd)
-	if runtime.GOOS == "linux" {
-		cmd.Env = append(os.Environ(), "SAL_USE_VCLPLUGIN=svp")
-	}
-	output, err := cmd.CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return "", fmt.Errorf("LibreOffice timed out after %s", officeConversionTimeout)
+	output, err := runLibreOffice(converter, []string{input}, outputDir, profileDir, officeConversionTimeout)
+	if errors.Is(err, errOfficeConversionTimeout) {
+		return "", err
 	}
 	if err != nil {
 		return "", fmt.Errorf("LibreOffice couldn't convert it: %s", commandOutput(output, err))
 	}
-
 	pdf, err := findConvertedPDF(outputDir)
 	if err != nil {
 		return "", err

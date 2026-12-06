@@ -9,8 +9,8 @@ library.
 
 - **Merge**: drop in PDFs, Word/OpenDocument documents, Excel workbooks,
   PowerPoint presentations, text files, or images; drag rows to reorder (or use
-  the arrow buttons); and save one combined PDF. Non-PDF files are converted
-  locally with LibreOffice.
+  the arrow buttons); and save one combined PDF. PNG, JPEG, and GIF images are
+  embedded natively; LibreOffice-backed inputs are converted in batches.
 - **Preview and drag-reorder**: before saving a merge, review the exact output
   page ranges, drag rows to change their order, then open the real merged PDF
   in your system viewer.
@@ -26,7 +26,8 @@ library.
   virtualized, and encoded page streams are copied rather than rasterized or
   re-compressed. Progress is reported while work runs.
 - **Local by design**: the app contains no network code. Sources are converted
-  by the LibreOffice already installed on your computer; nothing is uploaded.
+  locally with the Go PDF writer or the LibreOffice installed on your computer;
+  nothing is uploaded.
 
 ![Pedeef merge preview](docs/screenshot-preview.png)
 
@@ -39,11 +40,12 @@ library.
 - [Go](https://go.dev/dl/) 1.27.3 or later.
 - Linux only: the GTK 3 runtime MyGo's native UI uses. No C toolchain or cgo is
   needed to build the app.
-- **LibreOffice** to merge anything other than PDFs: Word, Excel,
-  PowerPoint, OpenDocument, RTF, text, and image files. PDF-only merge and all
-  splitting work without it. Pedeef looks for `soffice`/`libreoffice` in
-  `PATH` and the standard macOS and Windows install locations. Set
-  `PEDEEF_SOFFICE` to an executable path if it lives elsewhere.
+- **LibreOffice** to merge Office/OpenDocument, RTF, text, and the less common
+  image formats: Word, Excel, PowerPoint, OpenDocument, RTF, text, BMP, TIFF,
+  WebP, and SVG. PNG, JPEG, and GIF are converted natively. Merges of PDFs and
+  those common images, and all splitting, work without LibreOffice. Pedeef looks for
+  `soffice`/`libreoffice` in `PATH` and the standard macOS and Windows install
+  locations. Set `PEDEEF_SOFFICE` to an executable path if it lives elsewhere.
 - **A PDF page renderer for editing**: [Poppler](https://poppler.freedesktop.org/)'s
   `pdftoppm` when present, otherwise LibreOffice. Page images are rendered only
   for the editor preview; saved PDFs keep their original vector content.
@@ -61,7 +63,8 @@ Merge accepts:
 | Images | `.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.tif`, `.tiff`, `.webp`, `.svg` |
 | Text | `.txt` |
 
-Split accepts PDF files only.
+PNG, JPEG, and GIF images are embedded directly. Other image formats and office
+documents use LibreOffice. Split accepts PDF files only.
 
 The `mygo` CLI is pinned as a [Go tool](https://go.dev/doc/modules/managing-dependencies#tools)
 in `go.mod`, so Bun, npm, and Node are not needed.
@@ -90,7 +93,7 @@ need `pdftoppm` or LibreOffice and are skipped otherwise. A benchmark merges
 3 × 100-page documents:
 
 ```sh
-go test . -run '^$' -bench 'BenchmarkMerge100Pages|BenchmarkSplitArchive' -benchmem
+go test . -run '^$' -bench 'BenchmarkMerge100Pages|BenchmarkSplitArchive|BenchmarkImageToPDF' -benchmem
 ```
 
 On a 2019 13-inch-class x86 laptop, `BenchmarkMerge100Pages` currently runs
@@ -224,16 +227,25 @@ and page content opens in the system viewer.
 
 ### Mixed-file conversion
 
-PDFs are merged directly by the PDF engine. Every other supported file is
-converted one at a time with headless LibreOffice into a temporary PDF, in the
-same order as the on-screen list. `mergeToPDF` keeps those PDFs in a private
-temporary directory and removes the whole directory after the merged PDF is
-written. The conversion process has a three-minute timeout per file and runs
-off the UI thread, with its own progress stages.
+PDFs are merged directly by the PDF engine. PNG, JPEG, and GIF images are
+embedded natively with the Go PDF writer: a normal JPEG keeps its original
+DCT stream, while other images are decoded, oriented from EXIF when needed, and
+embedded with Flate compression. Each image becomes one centered, fitted A4
+page. This avoids a LibreOffice launch per image.
 
-LibreOffice is not bundled: it is found at runtime in `PATH` or the standard
-application locations, or from `PEDEEF_SOFFICE`. The app never invokes a shell;
-paths are passed to `exec.Command` as separate arguments.
+All remaining LibreOffice-backed files are converted in batches. One headless
+LibreOffice process converts every file in a batch, so startup is paid once for
+a group instead of once per file. Files with the same base name go into separate
+batches because LibreOffice derives the output name from it. If an output is
+missing, only that file is retried individually so a single bad document cannot
+discard the rest. Each batch gets its own timeout and progress stage.
+
+`prepareMerge` keeps converted PDFs in a private temporary directory and removes
+the whole directory after the merged PDF is written, so the preview and save
+steps reuse the conversions without doing them again. LibreOffice is not
+bundled: it is found at runtime in `PATH`, the standard application locations,
+or `PEDEEF_SOFFICE`. The app never invokes a shell; paths are passed to
+`exec.Command` as separate arguments.
 
 ### Non-destructive editing
 
@@ -252,6 +264,14 @@ pages are mapped back into page coordinates.
 Text overlays use the PDF standard Helvetica font with WinAnsi encoding. Images
 and signatures can be PNG, JPEG, or GIF; transparent PNGs keep their alpha
 channel. Characters the standard font cannot encode are rejected at save time.
+
+### Image and batch conversion benchmarks
+
+`BenchmarkImageToPDF` embeds a 300 × 200 PNG in roughly **2 ms** with about
+**1.1 MB allocated** and 82 allocations, with no external process. A three-file
+text conversion has been clocked at about **3.6 s** for one batched LibreOffice
+launch, compared with roughly **7 s** for three separate launches on the same
+machine. Conversion time still depends on document complexity and LibreOffice.
 
 ### Standard-library PDF engine
 
@@ -305,9 +325,10 @@ comfortable for this utility's UI.
 Pedeef handles the page-level content of everyday PDFs. It does not rebuild every
 document-level feature when pages are copied into a new file:
 
-- **Non-PDF conversion depends on LibreOffice.** Its fidelity, fonts, and
-  page layout are whatever LibreOffice produces. The app does not embed
-  Microsoft Office engines.
+- **Office and uncommon-image conversion depends on LibreOffice.** Its
+  fidelity, fonts, and page layout are whatever LibreOffice produces. Native
+  PNG, JPEG, and GIF images use the Go writer. The app does not embed Microsoft
+  Office engines.
 - **Editing is non-destructive overlay editing.** Existing PDF text is not
   rewritten or reflowed. New text is an independently editable overlay, so the
   original page layout cannot move. Text overlays use Helvetica/WinAnsi rather

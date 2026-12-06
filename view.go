@@ -286,7 +286,7 @@ func (a *app) emptyState(c *ui.Context, t *ui.Theme, mode int) {
 				FontSize(11).TextColor(t.TextMuted).SingleLine()
 		})
 		if mode == modeMerge {
-			ui.Text(c, "Word, Excel, presentation, and image files convert with LibreOffice.").
+			ui.Text(c, "PNG, JPEG, and GIF embed directly; other formats use LibreOffice.").
 				FontSize(10.5).TextColor(t.TextMuted).SingleLine()
 		}
 	})

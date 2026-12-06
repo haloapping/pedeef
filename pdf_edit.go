@@ -9,11 +9,13 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // pageGeometry describes the visible page box and rotation. Display coordinates
@@ -458,14 +460,25 @@ func embedImage(b *builder, img image.Image) (Ref, error) {
 	return ref, nil
 }
 
+var deflateWriterPool = sync.Pool{
+	New: func() any {
+		zw, err := zlib.NewWriterLevel(io.Discard, zlib.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return zw
+	},
+}
+
 func deflateBytes(data []byte) ([]byte, error) {
 	var out bytes.Buffer
-	zw, err := zlib.NewWriterLevel(&out, zlib.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
+	zw := deflateWriterPool.Get().(*zlib.Writer)
+	zw.Reset(&out)
+	defer func() {
+		zw.Reset(io.Discard)
+		deflateWriterPool.Put(zw)
+	}()
 	if _, err := zw.Write(data); err != nil {
-		_ = zw.Close()
 		return nil, err
 	}
 	if err := zw.Close(); err != nil {
